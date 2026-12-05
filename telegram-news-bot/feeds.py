@@ -29,7 +29,7 @@ CATEGORIES = [
         "skip_url": ["/sport/", "/sports/"],  # спорт идёт в свою категорию
         "feeds": [
             {"name": "BBC News", "url": "https://feeds.bbci.co.uk/news/world/rss.xml"},
-            {"name": "The Guardian", "url": "https://www.theguardian.com/world/rss"},
+            {"name": "The Guardian", "url": "https://www.theguardian.com/world/rss", "guardian": {"section": "world"}},
             {"name": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml"},
             {"name": "Politico", "url": "https://rss.politico.com/politics-news.xml"},
         ],
@@ -109,15 +109,15 @@ CATEGORIES = [
         "feeds": [
             # Футбол
             {"name": "BBC Sport", "url": "https://feeds.bbci.co.uk/sport/football/rss.xml"},
-            {"name": "The Guardian Football", "url": "https://www.theguardian.com/football/rss"},
+            {"name": "The Guardian Football", "url": "https://www.theguardian.com/football/rss", "guardian": {"section": "football"}},
             {"name": "ESPN FC", "url": "https://www.espn.com/espn/rss/soccer/news"},
             # Бокс
             {"name": "BBC Sport Boxing", "url": "https://feeds.bbci.co.uk/sport/boxing/rss.xml"},
-            {"name": "The Guardian Boxing", "url": "https://www.theguardian.com/sport/boxing/rss"},
+            {"name": "The Guardian Boxing", "url": "https://www.theguardian.com/sport/boxing/rss", "guardian": {"tag": "sport/boxing"}},
             # Теннис
             {"name": "Sky Sports Tennis", "url": "https://www.skysports.com/rss/12110"},
             {"name": "BBC Sport Tennis", "url": "https://feeds.bbci.co.uk/sport/tennis/rss.xml"},
-            {"name": "The Guardian Tennis", "url": "https://www.theguardian.com/sport/tennis/rss"},
+            {"name": "The Guardian Tennis", "url": "https://www.theguardian.com/sport/tennis/rss", "guardian": {"tag": "sport/tennis"}},
         ],
     },
 ]
