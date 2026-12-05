@@ -129,11 +129,9 @@ def load_state():
     state["pool"] = [s for s in state["pool"] if s["category"] in CATEGORY_BY_KEY]
     # Оценки по старой шкале (одна мировая) — заново, по двум шкалам; история баллов — с нуля
     for story in state["pool"]:
-        if story.get("rating_v") != RATING_V:
-            story.update(importance=None, world=None, rate_tries=0, rating_v=RATING_V)
-            story.pop("peak", None)
-    if state.get("rating_v") != RATING_V:
+            if state.get("rating_v") != RATING_V:
         state["history"], state["rating_v"] = {}, RATING_V
+    GEMINI_BLOCK.update({m: t for m, t in state.get("gemini_block", {}).items() if t > time.time()})
     return state
 
 
@@ -145,6 +143,7 @@ def save_state(state):
     state["history"] = {k: [h for h in v if h[0] > since][-1500:] for k, v in state["history"].items()}
     state["posted"] = state["posted"][-8000:]
     state["digest"] = [d for d in state["digest"] if d["ts"] > time.time() - 36 * 3600][-300:]
+    state["gemini_block"] = {m: t for m, t in GEMINI_BLOCK.items() if t > time.time()}
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
 
@@ -312,18 +311,81 @@ def entry_videos(entry):
     return find_videos(markup, files)
 
 
+GUARDIAN_KEY = (os.getenv("GUARDIAN_KEY") or os.getenv("GUARDIAN_API_KEY", "")).strip()
+GUARDIAN_EVERY_MIN = int(os.getenv("GUARDIAN_EVERY_MIN", "30"))  # ключ Guardian — 500 запросов в сутки
+
+
+class _Entry(dict):
+    """Статья из Guardian API в том же виде, что запись RSS: entry.get(...) и entry.content."""
+    __getattr__ = dict.get
+
+
+def guardian_due():
+    """Ленты Guardian читаем раз в GUARDIAN_EVERY_MIN минут, а не каждый запуск: бережём лимит ключа."""
+    every = max(1, round(GUARDIAN_EVERY_MIN / INTERVAL_MIN))
+    return int(time.time() // (INTERVAL_MIN * 60)) % every == 0
+
+
+def guardian_entries(source):
+    """Свежие статьи Guardian через официальный API: RSS сайта отвечает серверам GitHub ошибкой 403."""
+    params = {"api-key": GUARDIAN_KEY, "order-by": "newest", "page-size": 20,
+              "show-fields": "trailText,body,thumbnail", "show-elements": "image"}
+    params.update(source["guardian"])
+    try:
+        resp = requests.get("https://content.guardianapis.com/search", params=params, timeout=20)
+    except requests.RequestException as exc:
+        # В тексте ошибки requests есть адрес с ключом — в журнал и в личку его не пускаем
+        raise RuntimeError(f"Guardian API: {type(exc).__name__}") from None
+    if resp.status_code != 200:
+        raise RuntimeError(f"Guardian API {resp.status_code}: {resp.text[:120]}")
+    entries = []
+    for r in resp.json().get("response", {}).get("results", []):
+        fields = r.get("fields") or {}
+        try:
+            published = datetime.strptime(r["webPublicationDate"], "%Y-%m-%dT%H:%M:%SZ")
+        except (KeyError, ValueError):
+            continue
+        media = []
+        for element in r.get("elements") or []:
+            if element.get("type") != "image" or element.get("relation") != "main":
+                continue
+            for asset in element.get("assets") or []:
+                url = asset.get("file") or ""
+                if url.startswith("http"):
+                    width = (asset.get("typeData") or {}).get("width") or ""
+                    media.append({"url": url, "width": str(width), "medium": "image",
+                                  "type": asset.get("mimeType") or "image/jpeg"})
+        if not media and fields.get("thumbnail"):
+            media.append({"url": fields["thumbnail"], "width": "500", "medium": "image"})
+        entries.append(_Entry(
+            title=r.get("webTitle", ""),
+            link=r.get("webUrl", ""),
+            summary=fields.get("trailText", ""),
+            content=[{"value": fields["body"]}] if fields.get("body") else [],
+            media_content=media,
+            published_parsed=published.timetuple(),
+        ))
+    return entries
+
+
 def fetch_feed(category, source):
     """Статьи одной ленты и текст ошибки (None — лента ответила)."""
     try:
-        resp = requests.get(source["url"], headers=HEADERS, timeout=20)
-        resp.raise_for_status()
-        feed = feedparser.parse(resp.content)
+        if source.get("guardian") and GUARDIAN_KEY:
+            if not guardian_due():
+                return [], None  # в этот запуск Guardian пропускаем — это не ошибка
+            entries = guardian_entries(source)
+        else:
+            resp = requests.get(source["url"], headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+            entries = feedparser.parse(resp.content).entries
     except Exception as exc:
         print(f"[!] {source['name']}: {exc}")
         return [], str(exc)[:150]
+
     items = []
     move = category.get("move")
-    for entry in feed.entries[:20]:
+    for entry in entries[:20]:
         link, title = entry.get("link"), clean_text(entry.get("title"))
         if not link or not title or skip_entry(link, title, category.get("skip_url", [])):
             continue
@@ -637,7 +699,8 @@ def min_score(key):
 
 
 def eligible(story, now):
-    rated = story["importance"] is not None or story.get("rate_tries", 0) >= 3 or not GEMINI_API_KEY
+    rated = (story["importance"] is not None or story.get("rate_tries", 0) >= 3 or not GEMINI_API_KEY
+    or rating_down())
     if not rated:
         return False
     score = story_score(story, now)
@@ -770,15 +833,73 @@ def is_repeat(story, recent):
     return recent[close[number - 1]] if 1 <= number <= len(close) else None
 
 
-# ---------- устойчивость к перегрузке Gemini (503/429) ----------
+# ---------- устойчивость к перегрузке и лимитам Gemini (503/429) ----------
 
 class Overloaded(TranslationError):
     """Gemini перегружен (503) или исчерпан лимит (429): это временно."""
 
 
+class QuotaExhausted(Overloaded):
+    """Лимит запросов модели исчерпан: до его сброса модель не трогаем."""
+
+
+GEMINI_BLOCK = {}  # модель → до какого времени (unix) к ней не обращаться; хранится в state.json
+QUOTA_ALERTS = os.getenv("QUOTA_ALERTS", "1") == "1"  # раз в сутки сообщать, что лимит кончился
+QUOTA_FALLBACK = os.getenv("QUOTA_FALLBACK", "1") == "1"  # без оценок публиковать по перепечаткам
+RATE_MODELS = [m.strip() for m in os.getenv("RATE_MODELS", GEMINI_MODEL).split(",") if m.strip()]
+RATE_BATCH = int(os.getenv("RATE_BATCH", "25"))  # сюжетов в одном запросе на оценку
+RATE_WAIT_MIN = int(os.getenv("RATE_WAIT_MIN", "30"))  # неполную пачку копим не дольше стольких минут
+RATE_CALLS = int(os.getenv("RATE_CALLS", "3"))  # не больше стольких запросов на оценку за запуск
+
+
+def _pacific_reset():
+    """Google сбрасывает дневной лимит в полночь по тихоокеанскому времени (берём +5 минут запаса)."""
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("America/Los_Angeles"))
+    except Exception:
+        now = datetime.now(timezone(timedelta(hours=-8)))
+    return (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0).timestamp()
+
+
+def _quota_pause(resp):
+    """На сколько секунд модель недоступна после ответа 429 и дневной ли это лимит."""
+    try:
+        details = resp.json().get("error", {}).get("details", [])
+    except (ValueError, AttributeError):
+        details = []
+    delay, daily = 0.0, False
+    for detail in details:
+        kind = str(detail.get("@type", ""))
+        if kind.endswith("RetryInfo"):
+            match = re.match(r"([\d.]+)s", str(detail.get("retryDelay", "")))
+            if match:
+                delay = float(match.group(1))
+        if kind.endswith("QuotaFailure"):
+            for violation in detail.get("violations", []):
+                if "perday" in str(violation.get("quotaId", "")).lower():
+                    daily = True
+    if daily:
+        return max(delay, _pacific_reset() - time.time()), True
+    return (delay or 60.0), False
+
+
+def blocked_until(model):
+    until = GEMINI_BLOCK.get(model, 0)
+    return until if until > time.time() else 0
+
+
+def local_time(ts):
+    return datetime.fromtimestamp(ts, local_tz()).strftime("%H:%M")
+
+
 def gemini(prompt, schema, model=None, attempts=3, temperature=0.2):
-    """Запрос к Gemini с JSON-ответом по схеме. При перегрузке ждёт дольше."""
+    """Запрос к Gemini с JSON-ответом по схеме. При перегрузке ждёт дольше; если лимит
+    исчерпан — запоминает до какого времени и не тратит запросы впустую."""
     model = model or GEMINI_MODEL
+    until = blocked_until(model)
+    if until:
+        raise QuotaExhausted(f"Gemini ({model}): лимит исчерпан, следующая попытка в {local_time(until)}")
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -802,11 +923,19 @@ def gemini(prompt, schema, model=None, attempts=3, temperature=0.2):
             # таймаут и обрыв связи — временно: сюжеты ждут оценки, а не выходят без отбора
             error, busy = f"Gemini ({model}): {exc}", True
             continue
+        if resp.status_code == 429:
+            pause, daily = _quota_pause(resp)
+            if not daily and pause <= 30 and attempt < attempts - 1:
+                print(f"[!] Gemini ({model}): поминутный лимит, жду {pause:.0f} с")
+                error, busy, wait = f"Gemini ({model}) 429: поминутный лимит", True, pause + 1
+                continue
+            GEMINI_BLOCK[model] = time.time() + pause
+            kind = "дневной лимит" if daily else "лимит"
+            raise QuotaExhausted(f"Gemini ({model}): {kind} исчерпан, следующая попытка "
+                                 f"в {local_time(GEMINI_BLOCK[model])}")
         if resp.status_code != 200:
             error = f"Gemini ({model}) {resp.status_code}: {resp.text[:300]}"
-            busy = resp.status_code in (429, 500, 503, 504)
-            if resp.status_code == 429 and "quota" in resp.text.lower():
-                break  # лимит исчерпан — повтор через минуту не поможет, пробуем другую модель
+            busy = resp.status_code in (500, 503, 504)
             if busy:
                 wait = 20 * (attempt + 1)  # перегрузка проходит не за секунды
             if resp.status_code == 404:
@@ -826,7 +955,7 @@ def gemini(prompt, schema, model=None, attempts=3, temperature=0.2):
 
 
 def gemini_any(prompt, schema):
-    """Оценки и проверка повторов: сначала лёгкая модель, если она перегружена — сильная."""
+    """Проверка повторов: сначала лёгкая модель, если она недоступна — сильная."""
     error = None
     for model in dict.fromkeys([GEMINI_MODEL, GEMINI_TEXT_MODEL]):
         try:
@@ -837,28 +966,79 @@ def gemini_any(prompt, schema):
     raise error
 
 
+def gemini_rate(prompt, schema):
+    """Оценки — только моделями из RATE_MODELS: лимит модели, которая пишет посты, не трогаем."""
+    error = None
+    for model in RATE_MODELS:
+        try:
+            return gemini(prompt, schema, model, attempts=2)
+        except TranslationError as exc:
+            error = exc
+            print(f"[!] {exc}")
+    raise error
+
+
+def rating_down():
+    """Лимит моделей для оценок исчерпан больше чем на час — публикуем без оценки, по перепечаткам."""
+    now = time.time()
+    return QUOTA_FALLBACK and all(blocked_until(m) - now > 3600 for m in RATE_MODELS)
+
+
+def quota_problem():
+    """Раз в сутки — одно сообщение: лимит кончился, когда вернётся и что бот делает до тех пор."""
+    until = min((blocked_until(m) for m in RATE_MODELS), default=0)
+    if not QUOTA_ALERTS or not until or until - time.time() < 3600:
+        return
+    day = datetime.fromtimestamp(until, local_tz()).strftime("%Y-%m-%d")
+    meanwhile = ("публикует самые перепечатываемые новости без оценки" if QUOTA_FALLBACK
+                 else "новости ждут оценки")
+    problem(f"gemini-quota:{day}",
+            f"Дневной бесплатный лимит Gemini ({', '.join(RATE_MODELS)}) закончился. Бот больше не тратит "
+            f"на него запросы и сам вернётся к оценке в {local_time(until)} ({DIGEST_TZ}). "
+            f"До тех пор он {meanwhile}. Делать ничего не нужно; если так каждый день — "
+            f"посмотрите расход на https://ai.dev/rate-limit.")
+
+
 def rate_stories(pool):
-    """Gemini оценивает новые сюжеты пачками по 60: важность в рубрике и для всех."""
+    """Gemini оценивает новые сюжеты пачками по RATE_BATCH. Неполную пачку копит до RATE_WAIT_MIN
+    минут: на те же сюжеты уходит в 2–3 раза меньше запросов."""
     if not GEMINI_API_KEY:
         return
-    todo = [s for s in pool if s["importance"] is None and s.get("rate_tries", 0) < 3][:180]
-    for start in range(0, len(todo), 25):
-        batch = todo[start:start + 25]
+    todo = [s for s in pool if s["importance"] is None and s.get("rate_tries", 0) < 3]
+    if not todo:
+        return
+    now = time.time()
+    waited = max(now - s.get("first_seen", now) for s in todo) / 60
+    if len(todo) < RATE_BATCH and waited < RATE_WAIT_MIN:
+        print(f"Оценка подождёт: неоценённых сюжетов {len(todo)}, копим до {RATE_BATCH} "
+              f"или {RATE_WAIT_MIN} мин (прошло {waited:.0f})")
+        return
+    todo = todo[:RATE_BATCH * RATE_CALLS]
+    for start in range(0, len(todo), RATE_BATCH):
+        batch = todo[start:start + RATE_BATCH]
+        if start and len(batch) < RATE_BATCH:
+            break  # хвост из нескольких сюжетов оценим вместе со следующими
         lines = []
         for n, story in enumerate(batch, 1):
             m = story["members"][0]
             lines.append(f"{n}. [{CATEGORY_BY_KEY[story['category']]['title']}] {m['title']} — {m['summary'][:200]}")
         try:
-            scores = gemini_any(RATE_PROMPT + "\n".join(lines), RATE_SCHEMA)
+            scores = gemini_rate(RATE_PROMPT + "\n".join(lines), RATE_SCHEMA)
             if not isinstance(scores, list) or len(scores) != len(batch):
                 raise TranslationError("ответ не той длины")
             for story, value in zip(batch, scores):
                 story["importance"] = max(1, min(10, int(value["topic"])))
                 story["world"] = max(1, min(10, int(value["world"])))
+        except QuotaExhausted as exc:
+            print(f"[!] {exc}. Новости ждут оценки.")
+            quota_problem()
+            break
         except Overloaded as exc:
-            # Временная перегрузка: попытку не считаем, сюжеты ждут оценки, а не выходят без отбора
-            problem("rate", f"Gemini перегружен и не смог оценить новости: {exc}. "
-                            f"Новости ждут оценки, бот попробует в следующий запуск.")
+            if waited > 120:
+                problem("rate", f"Gemini уже больше двух часов не может оценить новости: {exc}. "
+                                f"Бот пробует каждый запуск.")
+            else:
+                print(f"[!] Gemini перегружен, оценка в следующий запуск: {exc}")
             break
         except Exception as exc:
             problem("rate", f"Gemini не смог оценить важность новостей: {exc}. "
