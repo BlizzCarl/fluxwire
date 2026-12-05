@@ -67,6 +67,7 @@ jobs:
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GUARDIAN_KEY: ${{ secrets.GUARDIAN_API_KEY }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           TRANSLATE_TO: ru
           PYTHONUNBUFFERED: "1"
