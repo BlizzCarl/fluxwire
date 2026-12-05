@@ -129,7 +129,10 @@ def load_state():
     state["pool"] = [s for s in state["pool"] if s["category"] in CATEGORY_BY_KEY]
     # Оценки по старой шкале (одна мировая) — заново, по двум шкалам; история баллов — с нуля
     for story in state["pool"]:
-            if state.get("rating_v") != RATING_V:
+        if story.get("rating_v") != RATING_V:
+            story.update(importance=None, world=None, rate_tries=0, rating_v=RATING_V)
+            story.pop("peak", None)
+    if state.get("rating_v") != RATING_V:
         state["history"], state["rating_v"] = {}, RATING_V
     GEMINI_BLOCK.update({m: t for m, t in state.get("gemini_block", {}).items() if t > time.time()})
     return state
