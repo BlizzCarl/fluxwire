@@ -141,7 +141,8 @@ def load_state():
 def save_state(state):
     border = time.time() - DEDUP_HOURS * 3600
     state["recent"] = [r for r in state["recent"] if r["ts"] > border][-2000:]
-    state["threads"] = {k: v for k, v in state["threads"].items() if v["ts"] > border}
+    state["threads"] = {k: v for k, v in state["threads"].items()
+                        if max(v["ts"], v.get("born", 0)) > border}
     since = time.time() - AUTO_DAYS * 86400
     state["history"] = {k: [h for h in v if h[0] > since][-1500:] for k, v in state["history"].items()}
     state["posted"] = state["posted"][-8000:]
@@ -1057,11 +1058,16 @@ def is_repeat(story, recent):
     Сначала быстрое сравнение по смыслу, в спорных случаях решает Gemini."""
     if not recent:
         return None
-    titles = [m["title"] for m in story["members"]]
+    members = story["members"]
+    titles = [m["title"] for m in members]
     recent = recent[-500:]  # последние сюжеты — этого хватает и не замедляет запуск
     old = [r["title"] for r in recent]
     sims, semantic = dedup.similarity(titles, old)
-    best = sims.max(axis=0)  # сходство каждой опубликованной новости с ближайшей статьёй сюжета
+    # Одну новость издания называют по-разному («GTA VI выйдет 26 мая» и «Rockstar назвала дату»),
+    # поэтому кандидатов ищем ещё и по началу текста
+    texts, _ = dedup.similarity([m.get("text") or m["title"] for m in members],
+                                [r.get("text") or r["title"] for r in recent])
+    best = np.maximum(sims, texts).max(axis=0)
     loose = 0.45 if semantic else 0.25  # мягкий порог: кандидаты на проверку
     close = [int(j) for j in np.argsort(-best)[:8] if best[j] >= loose]
     if not close:
@@ -1072,9 +1078,9 @@ def is_repeat(story, recent):
                 return recent[j]
     if not GEMINI_API_KEY:
         return None
-    main = story["members"][0]
+    main = members[0]
     text = (f"Новая: {main['title']} — {main['summary'][:300]}\n\nОпубликованные:\n"
-            + "\n".join(f"{n}. {old[j]}" for n, j in enumerate(close, 1)))
+            + "\n".join(f"{n}. {(recent[j].get('text') or old[j])[:300]}" for n, j in enumerate(close, 1)))
     try:
         answer = gemini_any(REPEAT_PROMPT + text, {"type": "OBJECT", "properties": {"repeat": {"type": "INTEGER"}},
                                                    "required": ["repeat"]})
@@ -1578,22 +1584,27 @@ def publish(category, story, urgent=False):
         page = telegraph_page(post["title"], post["paragraphs"], image[0] if image else None, item, videos)
     message = send_post(category, post, sources, image, keyboard(page, sources), videos, urgent)
     return {"title": post["title"], "url": page or post_link(message) or item["link"],
-            "msg": message.get("message_id") if isinstance(message, dict) else None}
+            "msg": message.get("message_id") if isinstance(message, dict) else None,
+            "told": " ".join(filter(None, [post["title"], post["lead"], post.get("meaning", "")]))}
 
 
 # ---------- обновления: новые факты о вышедшем сюжете ----------
 
-UPDATE_PROMPT = """Ты — выпускающий редактор новостного Telegram-канала. Канал уже опубликовал \
-новость (published). Пришла новая статья о том же сюжете (new).
-Реши, есть ли в новой статье существенный новый факт — развитие событий, о котором читателю \
-стоит узнать: принято решение, известен итог, изменилось число жертв или сумма, \
-пришло официальное подтверждение или опровержение, в историю вступила новая сторона, \
-то, что было обещано, произошло.
-Не новый факт: пересказ того же, обзор, анализ, мнения, реакция без последствий, те же цифры.
+UPDATE_PROMPT = """Ты — выпускающий редактор новостного Telegram-канала. Канал уже рассказал читателям \
+о сюжете: published — что было в посте, updates — обновления, которые уже вышли. Пришла новая статья (new).
+Реши, есть ли в new существенный факт, которого НЕТ ни в published, ни в updates: принято решение, \
+известен итог, изменилось число жертв или сумма, пришло официальное подтверждение или опровержение, \
+в историю вступила новая сторона, то, что было обещано, произошло.
+НЕ новый факт: то же самое другими словами; та же дата, цифра, имя или место, что уже есть в published \
+или updates; пересказ, обзор, анализ, мнения, слухи, реакция без последствий.
+Если дата или цифра совпадает с уже опубликованной — это повтор, а не перенос и не изменение.
+Не пиши «перенесена», «изменилась», «выросло», если в new прямо не сказано, что раньше было иначе.
+Сначала выпиши в known_facts ключевые факты из published и updates (даты, цифры, имена), потом сравни с new.
 Ответь JSON:
+known_facts — факты, которые читатель уже знает;
 new_fact — true или false;
 update — если true: обновление на русском, 1–2 коротких предложения, до 250 символов, \
-сразу с нового факта, без повтора того, что уже было в published. Грамотно, без опечаток. \
+сразу с нового факта, без повтора known_facts. Грамотно, без опечаток. \
 Если факт известен со слов одной стороны или не подтверждён, так и пиши: «по данным…», «как заявил…». \
 Если false — пустая строка.
 
@@ -1601,9 +1612,21 @@ update — если true: обновление на русском, 1–2 кор
 
 UPDATE_SCHEMA = {
     "type": "OBJECT",
-    "properties": {"new_fact": {"type": "BOOLEAN"}, "update": {"type": "STRING"}},
-    "required": ["new_fact", "update"],
+    "properties": {"known_facts": {"type": "ARRAY", "items": {"type": "STRING"}},
+                   "new_fact": {"type": "BOOLEAN"}, "update": {"type": "STRING"}},
+    "required": ["known_facts", "new_fact", "update"],
+    "propertyOrdering": ["known_facts", "new_fact", "update"],
 }
+
+
+def _numbers(text):
+    return set(re.findall(r"\d+(?:[.,]\d+)?", text))
+
+
+def repeats_known(text, known):
+    """Все числа и даты обновления уже были в посте или прошлых обновлениях — это пересказ, а не новость."""
+    nums = _numbers(text)
+    return bool(nums) and nums <= _numbers(" ".join(known))
 
 
 def maybe_update(state, category, story, old, urgent=False):
@@ -1616,9 +1639,12 @@ def maybe_update(state, category, story, old, urgent=False):
     thread = state["threads"].get(str(root), {"count": 0, "ts": 0})
     if thread["count"] >= UPDATE_MAX or now - thread["ts"] < UPDATE_GAP_MIN * 60:
         return False
+    # Сравниваем с тем, что читатель действительно прочитал: текст поста и прошлые обновления
+    published = thread.get("post") or old["title"]
+    updates = thread.get("updates", [])
     item = story["main"]
     paragraphs = item["rss_paragraphs"] or fetch_article(item["link"]).get("paragraphs", [])
-    data = {"published": old["title"],
+    data = {"published": published, "updates": updates,
             "new": {"title": item["title"], "summary": item["summary"],
                     "text": "\n".join(take_chars(paragraphs, 4000))}}
     try:
@@ -1631,6 +1657,9 @@ def maybe_update(state, category, story, old, urgent=False):
         return False
     if (TRANSLATE_TO == "ru" and not is_russian(text, share=0.3)) or garbled(text):
         print("[!] обновление вернулось с ошибками, не публикую")
+        return False
+    if repeats_known(text, [published, *updates, *map(str, answer.get("known_facts") or [])]):
+        print(f"[повтор] обновление повторяет уже известные даты и цифры, не публикую: {text}")
         return False
     sources = story_sources(story)
     names = " · ".join(name for name, _ in sources[:4])
@@ -1648,7 +1677,8 @@ def maybe_update(state, category, story, old, urgent=False):
         else:
             print(f"[!] обновление не отправлено: {exc}")
         return False
-    state["threads"][str(root)] = {"count": thread["count"] + 1, "ts": now}
+    state["threads"][str(root)] = {**thread, "count": thread["count"] + 1, "ts": now,
+                                   "updates": (updates + [text])[-5:]}
     return True
 
 
@@ -1876,7 +1906,13 @@ def run(only=None):
         state["pool"].remove(pooled)
         retire(state, pooled)
         msg = info.pop("msg", None)
+        told = info.pop("told", "")
         remember(state, seen, story["members"], msg)
+        if msg:
+            # Что именно прочитал подписчик: с этим сравниваются обновления и пересказы
+            state["threads"][str(msg)] = {"count": 0, "ts": 0, "born": time.time(),
+                                          "post": told, "updates": []}
+            state["recent"].append({"ts": time.time(), "title": info["title"], "text": told, "msg": msg})
         state["last_post"] = time.time()
         state["digest"].append({"ts": time.time(), "category": category["key"], **info})
         extra = f" (+{len(story['members']) - 1} похожих)" if len(story["members"]) > 1 else ""
