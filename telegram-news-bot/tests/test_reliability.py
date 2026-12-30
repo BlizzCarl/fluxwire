@@ -38,6 +38,61 @@ class ReliabilityTests(unittest.TestCase):
             self.assertEqual(request.call_count, 1)
         self.assertTrue(bot.rating_down())
 
+    def _old_story(self):
+        now = time.time()
+        return {"category": "movies", "importance": None, "world": None,
+                "first_seen": now - 3*3600, "rate_tries": 0, "signals": {},
+                "members": [{"source": "Variety", "title": "Harry Potter series premieres today",
+                             "summary": "Official premiere", "date": now - 3*3600}]}
+
+    def test_503_old_backlog_fallback_does_not_send_false_alarm(self):
+        story = self._old_story()
+        resp = Mock(status_code=503, text="UNAVAILABLE")
+        with patch.object(bot, "GEMINI_API_KEY", "fake"), patch.object(bot, "RATE_MODELS", ["test"]), \
+                patch.object(bot, "QUOTA_FALLBACK", True), patch.object(bot.requests, "post", return_value=resp), \
+                patch.object(bot, "BOT_TOKEN", "fake"), patch.object(bot, "ADMIN_CHAT_ID", "test-admin"), \
+                patch.object(bot, "tg") as telegram:
+            bot.rate_stories([story])
+            self.assertTrue(bot.rating_down())
+            self.assertTrue(bot.eligible(story, time.time()))
+            bot.send_alerts({"alerts": {}})
+            telegram.assert_not_called()
+            self.assertNotIn("rate", bot.PROBLEMS)
+
+    def test_503_without_fallback_still_alerts(self):
+        story = self._old_story()
+        resp = Mock(status_code=503, text="UNAVAILABLE")
+        with patch.object(bot, "GEMINI_API_KEY", "fake"), patch.object(bot, "RATE_MODELS", ["test"]), \
+                patch.object(bot, "QUOTA_FALLBACK", False), patch.object(bot.requests, "post", return_value=resp), \
+                patch.object(bot, "BOT_TOKEN", "fake"), patch.object(bot, "ADMIN_CHAT_ID", "test-admin"), \
+                patch.object(bot, "tg") as telegram:
+            bot.rate_stories([story])
+            self.assertFalse(bot.eligible(story, time.time()))
+            bot.send_alerts({"alerts": {}})
+            telegram.assert_called_once()
+            self.assertIn("Резервный режим пока недоступен", telegram.call_args.kwargs["text"])
+
+    def test_quota_fallback_only_logs_by_default(self):
+        bot.GEMINI_BLOCK["test"] = time.time() + 7200
+        with patch.object(bot, "RATE_MODELS", ["test"]), patch.object(bot, "QUOTA_FALLBACK", True), \
+                patch.object(bot, "QUOTA_ALERTS", False):
+            bot.quota_problem()
+            self.assertFalse(bot.PROBLEMS)
+            with patch.object(bot, "QUOTA_FALLBACK", False):
+                bot.quota_problem()
+                self.assertTrue(any(k.startswith("gemini-quota:") for k in bot.PROBLEMS))
+
+    def test_guardian_film_uses_existing_api_not_blocked_rss(self):
+        category = bot.CATEGORY_BY_KEY["movies"]
+        source = next(s for s in category["feeds"] if s["name"] == "The Guardian Film")
+        self.assertEqual(source["guardian"], {"section": "film"})
+        with patch.object(bot, "GUARDIAN_KEY", "test"), patch.object(bot, "guardian_due", return_value=True), \
+                patch.object(bot, "guardian_entries", return_value=[]) as api, patch.object(bot.requests, "get") as rss:
+            items, error = bot.fetch_feed(category, source)
+            self.assertFalse(error)
+            api.assert_called_once_with(source)
+            rss.assert_not_called()
+
     def test_429_uses_retry_after_and_preserves_cooldown(self):
         resp = Mock(status_code=429, headers={"Retry-After": "120"})
         resp.json.return_value = {"error": {}}

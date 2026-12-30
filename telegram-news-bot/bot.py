@@ -845,8 +845,8 @@ class QuotaExhausted(Overloaded):
 GEMINI_BLOCK = {}  # квоты → unix timestamp сброса
 GEMINI_BUSY = {}   # временные сбои сервиса → unix timestamp следующей попытки
 GEMINI_BUSY_SECONDS = int(os.getenv("GEMINI_BUSY_SECONDS", "600"))
-QUOTA_ALERTS = os.getenv("QUOTA_ALERTS", "1") == "1"  # раз в сутки сообщать, что лимит кончился
-QUOTA_FALLBACK = os.getenv("QUOTA_FALLBACK", "1") == "1"  # без оценок публиковать по перепечаткам
+QUOTA_ALERTS = os.getenv("QUOTA_ALERTS", "0") == "1"  # опционально: уведомлять о квоте даже при рабочем резерве
+QUOTA_FALLBACK = os.getenv("QUOTA_FALLBACK", "1") == "1"  # использовать локальную редакционную оценку
 RATE_MODELS = [m.strip() for m in os.getenv("RATE_MODELS", GEMINI_MODEL).split(",") if m.strip()]
 RATE_BATCH = int(os.getenv("RATE_BATCH", "25"))  # сюжетов в одном запросе на оценку
 RATE_WAIT_MIN = int(os.getenv("RATE_WAIT_MIN", "30"))  # неполную пачку копим не дольше стольких минут
@@ -992,7 +992,7 @@ def gemini_rate(prompt, schema):
 
 
 def rating_down():
-    """Когда все скоринговые модели временно недоступны, отбор по перепечаткам."""
+    """Когда все скоринговые модели временно недоступны, работает локальный редакционный отбор."""
     now = time.time()
     return bool(QUOTA_FALLBACK and RATE_MODELS and all(
         max(blocked_until(m), GEMINI_BUSY.get(m, 0)) > now for m in RATE_MODELS))
@@ -1001,10 +1001,13 @@ def rating_down():
 def quota_problem():
     """Раз в сутки — одно сообщение: лимит кончился, когда вернётся и что бот делает до тех пор."""
     until = min((blocked_until(m) for m in RATE_MODELS), default=0)
-    if not QUOTA_ALERTS or not until or until - time.time() < 3600:
+    if not until or until - time.time() < 3600:
+        return
+    if QUOTA_FALLBACK and not QUOTA_ALERTS:
+        print(f"[!] Дневная квота Gemini исчерпана до {local_time(until)}; работает резервный редакционный отбор.")
         return
     day = datetime.fromtimestamp(until, local_tz()).strftime("%Y-%m-%d")
-    meanwhile = ("публикует самые перепечатываемые новости без оценки" if QUOTA_FALLBACK
+    meanwhile = ("использует резервный редакционный отбор" if QUOTA_FALLBACK
                  else "новости ждут оценки")
     problem(f"gemini-quota:{day}",
             f"Дневной бесплатный лимит Gemini ({', '.join(RATE_MODELS)}) закончился. Бот больше не тратит "
@@ -1022,7 +1025,7 @@ def rate_stories(pool):
     if not todo:
         return
     if rating_down():
-        print("[!] Скоринговые модели временно недоступны; отбор по перепечаткам и сигналам.")
+        print("[!] Скоринговые модели временно недоступны; работает резервный редакционный отбор.")
         quota_problem()
         return
     now = time.time()
@@ -1062,19 +1065,24 @@ def rate_stories(pool):
             for story, (topic, world) in zip(batch, checked):
                 story.update(importance=topic, world=world)
         except QuotaExhausted as exc:
-            print(f"[!] {exc}. Новости ждут оценки.")
+            mode = "работает резервный редакционный отбор" if rating_down() else "новости ждут оценки"
+            print(f"[!] {exc}. {mode}.")
             quota_problem()
             break
         except Overloaded as exc:
-            if waited > 120:
-                problem("rate", f"Gemini уже больше двух часов не может оценить новости: {exc}. "
-                                f"Бот пробует каждый запуск.")
+            if rating_down():
+                # Это деградация провайдера, но не отказ бота: локальная оценка
+                # сохраняет пороги и персональные критерии. Не тревожим владельца.
+                print(f"[!] Gemini временно недоступен; работает резервный редакционный отбор: {exc}")
+            elif waited > 120:
+                problem("rate", "Gemini временно недоступен, а отбор новых материалов ожидает оценки. "
+                                "Резервный режим пока недоступен; подробности в журнале GitHub Actions.")
             else:
                 print(f"[!] Gemini перегружен, оценка в следующий запуск: {exc}")
             break
         except Exception as exc:
             problem("rate", f"Gemini не смог оценить важность новостей: {exc}. "
-                            f"Пока это так, бот публикует почти без отбора.")
+                            f"Проверьте журнал GitHub Actions; резервная оценка сохраняет редакционные пороги.")
             for story in batch:
                 story["rate_tries"] = story.get("rate_tries", 0) + 1
             break

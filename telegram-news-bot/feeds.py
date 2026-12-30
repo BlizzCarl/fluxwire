@@ -104,7 +104,7 @@ CATEGORIES = [
             {"name": "Deadline", "url": "https://deadline.com/feed/"},
             {"name": "The Hollywood Reporter", "url": "https://www.hollywoodreporter.com/feed/"},
             {"name": "IndieWire", "url": "https://www.indiewire.com/feed/"},
-            {"name": "The Guardian Film", "url": "https://www.theguardian.com/film/rss"},
+            {"name": "The Guardian Film", "url": "https://www.theguardian.com/film/rss", "guardian": {"section": "film"}},
         ],
     },
     {
