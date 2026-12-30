@@ -9,9 +9,6 @@ import re
 # These gates apply to the editorial rating, before popularity or source bonuses.
 MIN_TOPIC = {"world": 7, "science": 8, "tech": 7, "ai": 7,
              "games": 7, "movies": 7, "sport": 7}
-PREFERENCE = {"world": 0.3, "science": 0.1, "tech": 0.6, "ai": 0.5,
-              "games": 1.0, "movies": 1.0, "sport": 0.4}
-
 # RSS sections and publications owned by the same newsroom must not count twice.
 FAMILIES = {
     "motorsport": "motorsport-network", "autosport": "motorsport-network",
@@ -28,20 +25,59 @@ FAMILIES = {
 }
 
 
+def source_family(name):
+    name = str(name or "").casefold().strip()
+    return FAMILIES.get(name, name)
+
+
 def source_count(story):
-    names = {m.get("source", "").casefold().strip() for m in story.get("members", [])}
-    return len({FAMILIES.get(n, n) for n in names if n})
+    return len({source_family(m.get("source")) for m in story.get("members", []) if m.get("source")})
+
+
+# Detect repeated subjects without a whitelist of preferred franchises. Exact
+# quoted names and adjacent meaningful headline words are only ranking signals.
+SUBJECT_GENERIC = frozenset("the a an of in on for to and or with after before new latest first official "
+                            "film movie series show game season episode trailer release premiere "
+                            "date review scores rating ratings critic critics actor producer director "
+                            "record debut update news interview says said reveals announces confirms "
+                            "cast casting studio major world year today gets could will".split())
+
+
+def subject_keys(title):
+    def words(value):
+        return re.findall(r"[^\W_]+", value.casefold())
+    keys = set()
+    for match in re.finditer(r"[‘“\"]([^’”\"]{2,65})[’”\"]", title):
+        tokens = words(match.group(1))
+        if tokens and any(t not in SUBJECT_GENERIC and len(t) >= 3 for t in tokens):
+            keys.add(" ".join(tokens))
+    tokens = re.findall(r"[^\W_]+", title)
+    for first, second in zip(tokens, tokens[1:]):
+        if (first[:1].isupper() and second[:1].isupper() and len(first) >= 3 and len(second) >= 3
+                and first.casefold() not in SUBJECT_GENERIC and second.casefold() not in SUBJECT_GENERIC):
+            keys.add(f"{first.casefold()} {second.casefold()}")
+    return keys
+
+
+def repetition_penalty(story, history, now):
+    recent = [row for row in history if 0 <= now - row.get("ts", 0) <= 6 * 3600][-5:]
+    if not recent:
+        return 0.0
+    members = story.get("members", [])
+    families = {source_family(m.get("source")) for m in members if m.get("source")}
+    # A corroborated story is not punished just because one source was used recently.
+    source_repeats = min((sum(row.get("source") == family for row in recent)
+                          for family in families), default=0)
+    keys = set().union(*(subject_keys(str(m.get("title", ""))) for m in members))
+    subject_repeats = sum(bool(keys & subject_keys(row.get("title", ""))) for row in recent) \
+        if story.get("category") in ("games", "movies") else 0
+    return min(1.5, 0.65 * source_repeats) + min(2.5, 1.25 * subject_repeats)
 
 
 def has(pattern, text):
     return bool(re.search(pattern, text, re.I))
 
 
-FRANCHISE = (r"\b(?:harry potter|hogwarts|wizarding world|gta\s*(?:vi|6|v)?|grand theft auto|rockstar|"
-             r"playstation|xbox|nintendo|switch 2|call of duty|counter-strike|minecraft|fortnite|"
-             r"battlefield|elder scrolls|fallout|witcher|cyberpunk|resident evil|marvel|avengers|"
-             r"spider.man|batman|superman|star wars|lord of the rings|hbo|game of thrones|"
-             r"house of the dragon|avatar|jurassic|dune|disney|pixar)\b")
 MAJOR_COMPANY = (r"\b(?:apple|google|alphabet|microsoft|sony|nintendo|take.two|rockstar|"
                  r"netflix|disney|warner bros|openai|nvidia|tesla|amazon|samsung|meta|intel|amd)\b")
 BUSINESS_EVENT = (r"\b(?:bankrupt\w*|insolven\w*|acquir\w*|merger|acquisition|"
@@ -118,6 +154,19 @@ GAME_MOVIE_EVENT = (r"\b(?:release date|launch date|premieres?|opens? in cinemas
                     r"free to keep|free giveaway|free on epic|major expansion|"
                     r"studio (?:closes?|shuts down)|mass layoffs|lawsuit|scandal|"
                     r"data breach|antitrust|record fine|controversy)\b")
+# Content criteria independent of title, franchise, studio or publisher.
+ENTERTAINMENT_MAJOR = (r"\b(?:release date|launch date|premiere date|premieres?|"
+                       r"now available|out now|released|delayed|postponed|cancelled|canceled|"
+                       r"metacritic|rotten tomatoes|review roundup|review scores?|reviews? are in|"
+                       r"critic\w* (?:score|reviews?|rating|reception)|"
+                       r"box office record|record[- ]breaking|best[- ]ever|record debut|"
+                       r"free to keep|free giveaway|free on epic|studio (?:closes?|shuts down)|"
+                       r"mass layoffs|record fine)\b")
+ENTERTAINMENT_OPINION = (r"\b(?:says?|said|talks? about|reflects? on|recalls?|"
+                         r"interview|explains? why|reacts? to|admits?|shares? thoughts|"
+                         r"compares?|wants?|hopes?)\b")
+
+
 TECH_EVENT = (r"\b(?:launches?|unveils?|announces?|released|flagship|"
               r"first commercial|new model|benchmark record|major breakthrough|"
               r"recalls?|major outage|data breach|security vulnerability|"
@@ -169,26 +218,25 @@ def fallback_rating(story):
             and has(r"\b(?:cancer|disease|energy|battery|water|treatment|health|robot\w*)\b", text)
         ) else (5, 4, "научный результат без ясного практического эффекта")
     if category in ("games", "movies"):
-        franchise, event = has(FRANCHISE, text), has(GAME_MOVIE_EVENT, titles)
+        event = has(GAME_MOVIE_EVENT, titles)
+        major = has(ENTERTAINMENT_MAJOR, titles)
         if has(r"\b(?:calls? for|hopes? (?:to|for)|wants? (?:to|a)|would like|could return|"
                r"might return|teases? possible)\b", titles) and not has(
                r"\b(?:official release date|is confirmed|has been confirmed|official trailer)\b", titles):
             return 5, 3, "пожелание или предположение вместо нового события"
         is_review = any(item_milestone(member) == "review" for member in story.get("members", []))
         if is_review:
-            if franchise:
-                return (9 if has(r"\b(?:metacritic|rotten tomatoes|review roundup|review scores?|reviews? are in)\b", titles) else 8), 5, "рецензия на крупную франшизу"
-            if has(r"\b(?:metacritic|rotten tomatoes|review roundup|review scores?)\b", titles):
-                return 8, 5, "значимые оценки критиков"
-            return 7 if count >= 2 else 6, 4, "рецензия на новый релиз"
-        if franchise and event:
-            return 9, 6, "важное событие знакомой франшизы"
+            return (9 if major else 8), 5, "опубликована рецензия или оценка критиков"
+        if major:
+            return 9, 6, "существенный релиз, оценка или событие индустрии"
+        if has(ENTERTAINMENT_OPINION, titles) and not event:
+            return 5, 3, "обычный комментарий или интервью без нового события"
         if event:
-            return 8 if count >= 2 or has(r"\b(?:oscar\w*|box office record|metacritic|rotten tomatoes|reviews? are in|free to keep)\b", titles) else 7, 5, "релиз, оценки или событие индустрии"
-        if has(r"\b(?:review|reviews)\b", titles):
-            return (8, 5, "рецензия на крупную франшизу") if franchise else (6, 4, "рядовая рецензия")
-        if has(MAJOR_COMPANY, titles) and has(BUSINESS_EVENT, titles):
-            return 8, 6, "важное изменение компании индустрии"
+            return 8 if count >= 2 or has(r"\b(?:oscar\w*|emmy\w*|golden globe\w*|"
+                                           r"official trailer|first trailer|confirmed casting|cast as|"
+                                           r"major expansion|lawsuit|scandal)\b", titles) else 7, 5, "релиз, оценки или событие индустрии"
+        if has(BUSINESS_EVENT, titles):
+            return (8 if count >= 2 else 7), 6, "важное изменение компании индустрии"
     if category == "sport":
         if has(F1, text) or any(m.get("source", "").casefold() in
                                ("motorsport", "autosport", "bbc formula 1") for m in story.get("members", [])):

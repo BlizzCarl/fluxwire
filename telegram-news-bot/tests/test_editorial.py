@@ -63,6 +63,51 @@ class EditorialTests(unittest.TestCase):
         self.assertTrue(editorial.distinct_milestone("movies", release["members"][0]["title"], review["members"][0]["title"]))
         self.assertFalse(editorial.distinct_milestone("movies", "Harry Potter series review", "Harry Potter critic reviews"))
 
+    def test_entertainment_rating_independent_of_franchise_name(self):
+        for suffix in (" premieres today", " official trailer revealed", " reviews are in: Rotten Tomatoes score revealed",
+                       " star says she likes filming", " studio shuts down"):
+            with self.subTest(suffix=suffix):
+                hp = story("movies", "Harry Potter" + suffix)
+                original = story("movies", "North Harbor" + suffix)
+                self.assertEqual(editorial.fallback_rating(hp), editorial.fallback_rating(original))
+                self.assertEqual(bot.eligible(hp, self.now), bot.eligible(original, self.now))
+        for suffix in (" release date announced", " reviews are in", " actor says he hopes to return"):
+            self.assertEqual(editorial.fallback_rating(story("games", "GTA VI" + suffix)),
+                             editorial.fallback_rating(story("games", "North Harbor" + suffix)))
+
+    def test_actual_interview_does_not_get_special_treatment(self):
+        s = story("movies", "Janet McTeer, Who Plays Professor McGonagall in ‘Harry Potter’ Series, Says She Can't Out-Maggie Maggie Smith")
+        self.assertEqual(editorial.fallback_rating(s)[0], 5)
+        self.assertFalse(bot.eligible(s, self.now))
+        self.assertNotIn("Гарри Поттер", bot.RATE_PROMPT)
+        self.assertNotIn("GTA", bot.RATE_PROMPT)
+
+    def test_repeated_subject_and_source_favor_equally_relevant_new_story(self):
+        repeated = story("movies", "‘Harry Potter’ Series premieres today", topic=9, world=6, sources=("Variety",))
+        fresh = story("movies", "‘North Harbor’ Series premieres today", topic=9, world=6, sources=("Deadline",))
+        history = [{"ts": self.now-100-i*900, "title":"‘Harry Potter’ Series News", "source":"variety"} for i in range(3)]
+        self.assertGreater(editorial.repetition_penalty(repeated, history, self.now), 0)
+        self.assertEqual(editorial.repetition_penalty(fresh, history, self.now), 0)
+        order = [{"key":"movies"}]
+        self.assertIs(bot.choose([repeated, fresh], order, self.now, [], history), fresh)
+        # Not a quota: if only the repeated topic is worthy, it can still be published.
+        self.assertIs(bot.choose([repeated], order, self.now, [], history), repeated)
+        repeated.update(importance=10, world=9)
+        self.assertIs(bot.choose([fresh, repeated], order, self.now, [], history), repeated)
+
+    def test_diversity_not_tied_to_specific_name(self):
+        for name in ("Harry Potter", "North Harbor", "Star Wars"):
+            current = story("movies", f"‘{name}’ Official Trailer", topic=9, world=5, sources=("Variety",))
+            previous = [{"ts":self.now-60, "title":f"‘{name}’ announces cast", "source":"variety"}]
+            self.assertAlmostEqual(editorial.repetition_penalty(current, previous, self.now), 1.90)
+
+    def test_diversity_expires_and_independent_sources_help(self):
+        repeat = story("movies", "North Harbor premiere", sources=("Variety", "Deadline"))
+        history = [{"ts": self.now-60, "title": "Other Movie", "source": "variety"}]
+        self.assertEqual(editorial.repetition_penalty(repeat, history, self.now), 0)
+        self.assertEqual(editorial.repetition_penalty(repeat, [{"ts":self.now-7*3600,
+                        "title":"North Harbor premiere", "source":"variety"}], self.now), 0)
+
     def test_dedicated_review_feed_detects_unlabelled_review(self):
         review = story("games", "New Harry Potter Hogwarts adventure shines", sources=("GameSpot Reviews",))
         self.assertTrue(bot.eligible(review, self.now))
@@ -130,6 +175,7 @@ class EditorialTests(unittest.TestCase):
             publish.assert_called_once()
             self.assertEqual(publish.call_args.args[0]["key"], "sport")
             self.assertEqual(len(bot.load_state()["pool"]), 1)
+            self.assertEqual(bot.load_state()["recent_publications"][0]["category"], "sport")
             self.assertEqual(bot.load_state()["pool"][0]["category"], "science")
             telegram.assert_not_called()
 

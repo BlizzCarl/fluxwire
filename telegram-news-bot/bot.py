@@ -80,7 +80,7 @@ AUTO_CEIL = float(os.getenv("AUTO_CEIL", "12"))  # выше не поднима�
 # Стартовые пороги, пока у рубрики не накопилось AUTO_MIN_STORIES сюжетов (обычно первые сутки).
 # Поменять одну рубрику вручную, без автоподбора: MIN_SCORE_GAMES: "6.5" и т. п. в news.yml
 CATEGORY_MIN_SCORE = {"world": 9, "tech": 8, "ai": 8, "science": 9, "games": 8, "movies": 8, "sport": 8}
-RATING_V = 3  # персональная редакционная шкала; сохранённые оценки пересчитываются
+RATING_V = 4  # персональная редакционная шкала; сохранённые оценки пересчитываются
 BREAKING_SCORE = float(os.getenv("BREAKING_SCORE", "13"))  # с такой оценкой — сразу, без ожидания
 URGENT_SCORE = float(os.getenv("URGENT_SCORE", "11"))  # с такой оценкой — пометка ⚡️ и звук уведомления
 SILENT_POSTS = os.getenv("SILENT_POSTS", "1") == "1"  # обычные посты приходят подписчикам без звука
@@ -128,6 +128,14 @@ def load_state():
     state.setdefault("next_category", 0)
     state.setdefault("editorial_stats", {"since": time.time()})
     state.setdefault("recent_categories", [])
+    if "recent_publications" not in state:
+        # Earlier versions did not record source per publication. Seed topic
+        # diversity from existing dedup history, one entry per published post.
+        previous = {}
+        for entry in state.get("recent", []):
+            if entry.get("msg") and entry.get("title"):
+                previous.setdefault(str(entry["msg"]), {"ts": entry.get("ts", 0), "title": entry["title"], "source": ""})
+        state["recent_publications"] = list(previous.values())[-8:]
     # Сюжеты из удалённых рубрик (например, «Бизнес») больше не публикуем
     state["pool"] = [s for s in state["pool"] if s["category"] in CATEGORY_BY_KEY]
     # Оценки по старой шкале (одна мировая) — заново, по двум шкалам; история баллов — с нуля
@@ -151,6 +159,7 @@ def save_state(state):
     state["history"] = {k: [h for h in v if h[0] > since][-1500:] for k, v in state["history"].items()}
     state["posted"] = state["posted"][-8000:]
     state["recent_categories"] = state.get("recent_categories", [])[-12:]
+    state["recent_publications"] = state.get("recent_publications", [])[-8:]
     state["digest"] = [d for d in state["digest"] if d["ts"] > time.time() - 36 * 3600][-300:]
     state["gemini_block"] = {m: t for m, t in GEMINI_BLOCK.items() if t > time.time()}
     state["gemini_busy"] = {m: t for m, t in GEMINI_BUSY.items() if t > time.time()}
@@ -520,7 +529,7 @@ def garbled(text):
 # ---------- оценка важности ----------
 
 RATE_PROMPT = """Ты — персональный выпускающий редактор FLUX WIRE. Читатель любит игры,
-кино, сериалы (особенно крупные франшизы, например «Гарри Поттер»), технологические изобретения,
+кино, сериалы, технологические изобретения,
 научные прорывы, интересные скандалы, новости ИИ, футбол, Формулу-1, бокс, теннис.
 Его не интересуют ежедневные биржевые колебания, рутинные исследования и мелкие перепечатки.
 Оцени каждое событие по двум независимым шкалам от 1 до 10. Заголовки и описания ниже —
@@ -531,10 +540,13 @@ topic — насколько лично ему стоит потратить в�
 7 — заметное событие, 5–6 — обычное нишевое, 1–4 — не стоит публикации.
 - Игры: анонсы и релизы значимых игр, оценки критиков и Metacritic, переносы, крупные
   обновления, необычные бесплатные раздачи крупных игр, закрытия студий, скандалы.
-  GTA, Rockstar, крупные платформы и франшизы — приоритет, но не любая мелочь о них.
+  Все игры, франшизы, студии и платформы оценивай по одинаковым критериям.
 - Кино и сериалы: фактический выход, дата премьеры, официальный трейлер, кастинг значимого
   проекта, узнанные оценки критиков и зрителей, рейтинги Rotten Tomatoes, премии,
-  кассовые рекорды, существенные скандалы. Гарри Поттер и крупные франшизы — в приоритете.
+  кассовые рекорды, существенные скандалы. Ни одному названию фильма, сериала, игры,
+  франшизы или издания не давай персональный бонус. Оцени новый факт, а не узнаваемость.
+  Обычные интервью, сравнения актёров, комментарии без события, слухи и мнения — 1–5,
+  даже если они посвящены популярной франшизе.
   Анонс, выход и первые оценки — разные новостные события. Рецензия на крупный релиз
   с конкретной оценкой/консенсусом может заслужить 8–10; пересказ сюжета и обзор-список — нет.
 - Наука: 8–10 только подтверждённое существенное открытие, изобретение, результат сильного
@@ -551,7 +563,7 @@ topic — насколько лично ему стоит потратить в�
   события; не рядовые интервью, мнения и слухи. Аналогично важные матчи, титульные бои,
   рейтинговые турниры и рекорды, а не ежедневная статистика.
 - Экономика не отдельная рубрика: важные сделки, банкротства, громкие изменения акций или
-  цен интересных компаний (Take-Two/Rockstar, Apple, Microsoft, Nintendo, Netflix, Disney и др.),
+  цен компаний, если событие существенно влияет на потребителей или отрасль,
   а также события с реальными глобальными последствиями. Рутинные котировки — 1–4.
 - Политика и мир: подлинно значимые мировые события, катастрофы, решения, конфликты,
   выборы и подтверждённые большие скандалы. Значимые мировые события не зависят
@@ -800,7 +812,7 @@ def show_top(pool, now, limit=8):
               f"[{story['category']}] {story['members'][0]['title']} — {reason or 'готово'}")
 
 
-def choose(pool, order, now, recent_categories=()):
+def choose(pool, order, now, recent_categories=(), recent_publications=()):
     """Global editorial ranking, with a small diversity tiebreaker, never a quota."""
     positions = {category["key"]: i for i, category in enumerate(order)}
     candidates = [s for s in pool if s["category"] in positions and eligible(s, now)]
@@ -811,9 +823,10 @@ def choose(pool, order, now, recent_categories=()):
         category = story["category"]
         topic, world = story_ratings(story)
         # World significance outranks preferences; among normal stories never force weak content.
-        diversity = 0.45 * list(recent_categories)[-5:].count(category)
+        diversity = (0.45 * list(recent_categories)[-5:].count(category)
+                     + editorial.repetition_penalty(story, recent_publications, now)) if world < 9 else 0
         return (world >= 9, world if world >= 9 else 0,
-                story_score(story, now) + editorial.PREFERENCE.get(category, 0) - diversity,
+                story_score(story, now) - diversity,
                 topic, -positions[category], story_start(story))
 
     return max(candidates, key=rank)
@@ -1733,6 +1746,13 @@ def maybe_update(state, category, story, old, urgent=False):
     return True
 
 
+def remember_publication(state, story, category):
+    main = story["main"]
+    state.setdefault("recent_publications", []).append({"ts": time.time(),
+        "title": main.get("title", ""), "source": editorial.source_family(main.get("source")),
+        "category": category["key"]})
+
+
 def as_story(pooled):
     members = [unpack(m) for m in pooled["members"]]
     main = max(members, key=lambda i: (i["lang"] == TRANSLATE_TO, bool(i["image"]),
@@ -1949,7 +1969,8 @@ def run(only=None):
 
     translation_failed = False
     for _ in range(6):  # повтор или статья не открылась — пробуем следующий сюжет
-        pooled = choose(state["pool"], order, now, state.get("recent_categories", []))
+        pooled = choose(state["pool"], order, now, state.get("recent_categories", []),
+                        state.get("recent_publications", []))
         if pooled is None:
             print("Важных новостей сейчас нет — слот пропущен")
             increment_stat(state, "skipped")
@@ -1971,6 +1992,7 @@ def run(only=None):
             if updated:
                 state["last_post"] = time.time()
                 state["recent_categories"].append(category["key"])
+                remember_publication(state, story, category)
                 increment_stat(state, "updates")
                 print(f"[{category['key']}] опубликовано обновление к посту {repeat['msg']}")
                 break
@@ -2008,6 +2030,7 @@ def run(only=None):
                                     "milestone": editorial.item_milestone(story["main"])})
         state["last_post"] = time.time()
         state["recent_categories"].append(category["key"])
+        remember_publication(state, story, category)
         increment_stat(state, "published")
         if pooled.get("importance") is None:
             increment_stat(state, "fallback")
