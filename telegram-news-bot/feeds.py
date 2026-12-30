@@ -31,7 +31,7 @@ CATEGORIES = [
             {"name": "BBC News", "url": "https://feeds.bbci.co.uk/news/world/rss.xml"},
             {"name": "The Guardian", "url": "https://www.theguardian.com/world/rss", "guardian": {"section": "world"}},
             {"name": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml"},
-            {"name": "Politico", "url": "https://rss.politico.com/politics-news.xml"},
+            {"name": "France 24", "url": "https://www.france24.com/en/rss"},
         ],
     },
     {
@@ -45,6 +45,7 @@ CATEGORIES = [
             {"name": "Phys.org", "url": "https://phys.org/rss-feed/"},
             {"name": "ScienceAlert", "url": "https://www.sciencealert.com/feed"},
             {"name": "Nature", "url": "https://www.nature.com/nature.rss"},
+            {"name": "Science", "url": "https://www.science.org/rss/news_current.xml"},
             # Медицина: только главные новости дня, без потока мелких исследований
             {"name": "Medical Xpress", "url": "https://medicalxpress.com/rss-feed/breaking/"},
         ],
@@ -82,7 +83,8 @@ CATEGORIES = [
         "emoji": "🎮",
         "tag": "игры",
         "feeds": [
-            {"name": "IGN", "url": "https://feeds.ign.com/ign/all"},
+            {"name": "GameSpot", "url": "https://www.gamespot.com/feeds/news/"},
+            {"name": "VGC", "url": "https://www.videogameschronicle.com/feed/"},
             {"name": "Eurogamer", "url": "https://www.eurogamer.net/feed"},
             {"name": "PC Gamer", "url": "https://www.pcgamer.com/rss/"},
             {"name": "Polygon", "url": "https://www.polygon.com/rss/index.xml"},
@@ -110,7 +112,7 @@ CATEGORIES = [
             # Футбол
             {"name": "BBC Sport", "url": "https://feeds.bbci.co.uk/sport/football/rss.xml"},
             {"name": "The Guardian Football", "url": "https://www.theguardian.com/football/rss", "guardian": {"section": "football"}},
-            {"name": "ESPN FC", "url": "https://www.espn.com/espn/rss/soccer/news"},
+            {"name": "Sky Sports Football", "url": "https://www.skysports.com/rss/12040"},
             # Бокс
             {"name": "BBC Sport Boxing", "url": "https://feeds.bbci.co.uk/sport/boxing/rss.xml"},
             {"name": "The Guardian Boxing", "url": "https://www.theguardian.com/sport/boxing/rss", "guardian": {"tag": "sport/boxing"}},

@@ -54,6 +54,15 @@ jobs:
           path: telegram-news-bot/.cache/fastembed
           key: fastembed-paraphrase-multilingual-MiniLM-L12-v2
 
+      - name: Offline translation model cache
+        uses: actions/cache@v4
+        with:
+          path: telegram-news-bot/.cache/translation
+          key: translation-argos-en-ru-1-9-v1
+
+      - name: Regression tests
+        run: python -m unittest discover -s tests -q
+
       - name: Run bot
         run: |
           case "$MODE" in

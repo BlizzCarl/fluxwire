@@ -135,6 +135,7 @@ def load_state():
     if state.get("rating_v") != RATING_V:
         state["history"], state["rating_v"] = {}, RATING_V
     GEMINI_BLOCK.update({m: t for m, t in state.get("gemini_block", {}).items() if t > time.time()})
+    GEMINI_BUSY.update({m: t for m, t in state.get("gemini_busy", {}).items() if t > time.time()})
     return state
 
 
@@ -148,8 +149,11 @@ def save_state(state):
     state["posted"] = state["posted"][-8000:]
     state["digest"] = [d for d in state["digest"] if d["ts"] > time.time() - 36 * 3600][-300:]
     state["gemini_block"] = {m: t for m, t in GEMINI_BLOCK.items() if t > time.time()}
+    state["gemini_busy"] = {m: t for m, t in GEMINI_BUSY.items() if t > time.time()}
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+    temporary = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+    temporary.replace(STATE_FILE)
 
 
 def link_key(url):
@@ -382,7 +386,10 @@ def fetch_feed(category, source):
         else:
             resp = requests.get(source["url"], headers=HEADERS, timeout=20)
             resp.raise_for_status()
-            entries = feedparser.parse(resp.content).entries
+            parsed = feedparser.parse(resp.content)
+            if not parsed.entries and not parsed.get("version"):
+                raise ValueError("сервер не вернул RSS/Atom")
+            entries = parsed.entries
     except Exception as exc:
         print(f"[!] {source['name']}: {exc}")
         return [], str(exc)[:150]
@@ -486,57 +493,6 @@ class TranslationError(Exception):
     pass
 
 
-class Overloaded(TranslationError):
-    """Gemini перегружен (503) или исчерпан лимит (429): это временно."""
-
-
-def gemini(prompt, schema, model=None, attempts=3, temperature=0.2):
-    """Запрос к Gemini с JSON-ответом по схеме. Ключ бесплатный: https://aistudio.google.com/apikey"""
-    model = model or GEMINI_MODEL
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            # Строгая схема, иначе модель иногда ломает JSON на длинных текстах
-            "responseSchema": schema,
-            "temperature": temperature,
-            "maxOutputTokens": 65536,
-        },
-    }
-    error, busy, wait = None, False, 0
-    for attempt in range(attempts):
-        if wait:
-            time.sleep(wait)
-        wait = 5 * (attempt + 1)
-        try:
-            resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": GEMINI_API_KEY}, json=body, timeout=120,
-            )
-        except requests.RequestException as exc:
-            error, busy = f"Gemini ({model}): {exc}", False
-            continue
-        if resp.status_code != 200:
-            error = f"Gemini ({model}) {resp.status_code}: {resp.text[:300]}"
-            busy = resp.status_code in (429, 503)
-            if busy:
-                wait = 20 * (attempt + 1)  # перегрузка проходит не за секунды
-            if resp.status_code == 404:
-                problem(f"gemini404:{model}", f"Модель Gemini «{model}» не найдена: похоже, Google снял её "
-                                              f"с поддержки. Поменяйте её название в news.yml или bot.py.")
-                break
-            if resp.status_code in (400, 401, 403):  # ключ неверный — повтор не поможет
-                problem("gemini-key", f"Gemini не принимает ключ или запрос ({resp.status_code}). "
-                                      f"Проверьте секрет GEMINI_API_KEY.")
-                break
-            continue
-        try:
-            return json.loads(resp.json()["candidates"][0]["content"]["parts"][0]["text"])
-        except (KeyError, IndexError, ValueError) as exc:
-            error, busy = f"Gemini ({model}) вернул испорченный ответ: {exc}", False
-    raise (Overloaded if busy else TranslationError)(error)
-
-
 # Слово, где перемешаны кириллица и латиница («мaшина»), — верный признак сбоя нейросети
 MIXED_WORD = re.compile(r"\b(?=\w*[а-яё])(?=\w*[a-z])\w+\b", re.I)
 
@@ -577,33 +533,6 @@ RATE_SCHEMA = {"type": "ARRAY", "items": {
     "properties": {"topic": {"type": "INTEGER"}, "world": {"type": "INTEGER"}},
     "required": ["topic", "world"],
 }}
-
-
-def rate_stories(pool):
-    """Gemini оценивает новые сюжеты пачками по 60: важность в рубрике и для всех."""
-    if not GEMINI_API_KEY:
-        return
-    todo = [s for s in pool if s["importance"] is None and s.get("rate_tries", 0) < 3][:180]
-    for start in range(0, len(todo), 60):
-        batch = todo[start:start + 60]
-        lines = []
-        for n, story in enumerate(batch, 1):
-            m = story["members"][0]
-            lines.append(f"{n}. [{CATEGORY_BY_KEY[story['category']]['title']}] {m['title']} — {m['summary'][:200]}")
-        try:
-            scores = gemini(RATE_PROMPT + "\n".join(lines), RATE_SCHEMA)
-            if not isinstance(scores, list) or len(scores) != len(batch):
-                raise TranslationError("ответ не той длины")
-            for story, value in zip(batch, scores):
-                story["importance"] = max(1, min(10, int(value["topic"])))
-                story["world"] = max(1, min(10, int(value["world"])))
-        except Exception as exc:
-            problem("rate", f"Gemini не смог оценить важность новостей: {exc}. "
-                            f"Пока это так, бот публикует почти без отбора.")
-            for story in batch:
-                story["rate_tries"] = story.get("rate_tries", 0) + 1
-            break
-        time.sleep(2)
 
 
 def apply_signals(pool):
@@ -804,39 +733,6 @@ REPEAT_PROMPT = """Ты — выпускающий редактор новост
 """
 
 
-def is_repeat(story, recent):
-    """Запись об уже опубликованной новости о том же событии ({title, msg, …}) или None.
-    Сначала быстрое сравнение по смыслу, в спорных случаях решает Gemini."""
-    if not recent:
-        return None
-    titles = [m["title"] for m in story["members"]]
-    recent = recent[-500:]  # последние сюжеты — этого хватает и не замедляет запуск
-    old = [r["title"] for r in recent]
-    sims, semantic = dedup.similarity(titles, old)
-    best = sims.max(axis=0)  # сходство каждой опубликованной новости с ближайшей статьёй сюжета
-    loose = 0.45 if semantic else 0.25  # мягкий порог: кандидаты на проверку
-    close = [int(j) for j in np.argsort(-best)[:8] if best[j] >= loose]
-    if not close:
-        return None
-    for j in close:
-        for i, title in enumerate(titles):
-            if dedup.same_story(sims[i, j], title, old[j], semantic):
-                return recent[j]
-    if not GEMINI_API_KEY:
-        return None
-    main = story["members"][0]
-    text = (f"Новая: {main['title']} — {main['summary'][:300]}\n\nОпубликованные:\n"
-            + "\n".join(f"{n}. {old[j]}" for n, j in enumerate(close, 1)))
-    try:
-        answer = gemini(REPEAT_PROMPT + text, {"type": "OBJECT", "properties": {"repeat": {"type": "INTEGER"}},
-                                               "required": ["repeat"]})
-        number = int(answer.get("repeat", 0))
-    except Exception as exc:
-        print(f"[!] не удалось проверить повтор: {exc}")
-        return None
-    return recent[close[number - 1]] if 1 <= number <= len(close) else None
-
-
 # ---------- устойчивость к перегрузке и лимитам Gemini (503/429) ----------
 
 class Overloaded(TranslationError):
@@ -847,7 +743,9 @@ class QuotaExhausted(Overloaded):
     """Лимит запросов модели исчерпан: до его сброса модель не трогаем."""
 
 
-GEMINI_BLOCK = {}  # модель → до какого времени (unix) к ней не обращаться; хранится в state.json
+GEMINI_BLOCK = {}  # квоты → unix timestamp сброса
+GEMINI_BUSY = {}   # временные сбои сервиса → unix timestamp следующей попытки
+GEMINI_BUSY_SECONDS = int(os.getenv("GEMINI_BUSY_SECONDS", "600"))
 QUOTA_ALERTS = os.getenv("QUOTA_ALERTS", "1") == "1"  # раз в сутки сообщать, что лимит кончился
 QUOTA_FALLBACK = os.getenv("QUOTA_FALLBACK", "1") == "1"  # без оценок публиковать по перепечаткам
 RATE_MODELS = [m.strip() for m in os.getenv("RATE_MODELS", GEMINI_MODEL).split(",") if m.strip()]
@@ -872,13 +770,17 @@ def _quota_pause(resp):
         details = resp.json().get("error", {}).get("details", [])
     except (ValueError, AttributeError):
         details = []
-    delay, daily = 0.0, False
+    try:
+        retry_after = float(resp.headers.get("Retry-After", 0))
+    except (ValueError, TypeError, AttributeError):
+        retry_after = 0
+    delay, daily = retry_after, False
     for detail in details:
         kind = str(detail.get("@type", ""))
         if kind.endswith("RetryInfo"):
             match = re.match(r"([\d.]+)s", str(detail.get("retryDelay", "")))
             if match:
-                delay = float(match.group(1))
+                delay = max(delay, float(match.group(1)))
         if kind.endswith("QuotaFailure"):
             for violation in detail.get("violations", []):
                 if "perday" in str(violation.get("quotaId", "")).lower():
@@ -904,6 +806,9 @@ def gemini(prompt, schema, model=None, attempts=3, temperature=0.2):
     until = blocked_until(model)
     if until:
         raise QuotaExhausted(f"Gemini ({model}): лимит исчерпан, следующая попытка в {local_time(until)}")
+    busy_until = GEMINI_BUSY.get(model, 0)
+    if busy_until > time.time():
+        raise Overloaded(f"Gemini ({model}): временно недоступна, следующая попытка в {local_time(busy_until)}")
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -921,12 +826,12 @@ def gemini(prompt, schema, model=None, attempts=3, temperature=0.2):
         try:
             resp = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": GEMINI_API_KEY}, json=body, timeout=(10, 90),
+                headers={"x-goog-api-key": GEMINI_API_KEY}, json=body, timeout=(10, 45),
             )
         except requests.RequestException as exc:
-            # таймаут и обрыв связи — временно: сюжеты ждут оценки, а не выходят без отбора
-            error, busy = f"Gemini ({model}): {exc}", True
-            continue
+            # Fail over immediately; don't use the whole Actions budget retrying one provider.
+            GEMINI_BUSY[model] = time.time() + GEMINI_BUSY_SECONDS
+            raise Overloaded(f"Gemini ({model}): {type(exc).__name__}") from exc
         if resp.status_code == 429:
             pause, daily = _quota_pause(resp)
             if not daily and pause <= 30 and attempt < attempts - 1:
@@ -941,18 +846,23 @@ def gemini(prompt, schema, model=None, attempts=3, temperature=0.2):
             error = f"Gemini ({model}) {resp.status_code}: {resp.text[:300]}"
             busy = resp.status_code in (500, 503, 504)
             if busy:
-                wait = 20 * (attempt + 1)  # перегрузка проходит не за секунды
+                GEMINI_BUSY[model] = time.time() + GEMINI_BUSY_SECONDS
+                raise Overloaded(error)
             if resp.status_code == 404:
+                GEMINI_BUSY[model] = time.time() + GEMINI_BUSY_SECONDS
                 problem(f"gemini404:{model}", f"Модель Gemini «{model}» не найдена: похоже, Google снял её "
                                               f"с поддержки. Поменяйте её название в news.yml или bot.py.")
                 break
             if resp.status_code in (400, 401, 403):  # ключ неверный — повтор не поможет
+                GEMINI_BUSY[model] = time.time() + GEMINI_BUSY_SECONDS
                 problem("gemini-key", f"Gemini не принимает ключ или запрос ({resp.status_code}). "
                                       f"Проверьте секрет GEMINI_API_KEY.")
                 break
             continue
         try:
-            return json.loads(resp.json()["candidates"][0]["content"]["parts"][0]["text"])
+            result = json.loads(resp.json()["candidates"][0]["content"]["parts"][0]["text"])
+            GEMINI_BUSY.pop(model, None)
+            return result
         except (KeyError, IndexError, ValueError) as exc:
             error, busy = f"Gemini ({model}) вернул испорченный ответ: {exc}", False
     raise (Overloaded if busy else TranslationError)(error)
@@ -983,9 +893,10 @@ def gemini_rate(prompt, schema):
 
 
 def rating_down():
-    """Лимит моделей для оценок исчерпан больше чем на час — публикуем без оценки, по перепечаткам."""
+    """Когда все скоринговые модели временно недоступны, отбор по перепечаткам."""
     now = time.time()
-    return QUOTA_FALLBACK and all(blocked_until(m) - now > 3600 for m in RATE_MODELS)
+    return bool(QUOTA_FALLBACK and RATE_MODELS and all(
+        max(blocked_until(m), GEMINI_BUSY.get(m, 0)) > now for m in RATE_MODELS))
 
 
 def quota_problem():
@@ -1010,6 +921,10 @@ def rate_stories(pool):
         return
     todo = [s for s in pool if s["importance"] is None and s.get("rate_tries", 0) < 3]
     if not todo:
+        return
+    if rating_down():
+        print("[!] Скоринговые модели временно недоступны; отбор по перепечаткам и сигналам.")
+        quota_problem()
         return
     now = time.time()
     waited = max(now - s.get("first_seen", now) for s in todo) / 60
@@ -1153,81 +1068,80 @@ def _gemini_translate(parts):
     return result
 
 
+GOOGLE_NEXT_REQUEST = 0.0
+GOOGLE_COOLDOWN = 0.0
+
+
 def _translate_chunk(translator, text):
-    for attempt in range(2):
-        try:
-            return translator.translate(text) or text
-        except Exception as exc:
-            if attempt == 1:
-                raise TranslationError(exc)
-            time.sleep(3)
+    global GOOGLE_NEXT_REQUEST, GOOGLE_COOLDOWN
+    from deep_translator.exceptions import TooManyRequests
+
+    if time.monotonic() < GOOGLE_COOLDOWN:
+        raise TranslationError("Google Translate: временный лимит запросов")
+    wait = GOOGLE_NEXT_REQUEST - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    GOOGLE_NEXT_REQUEST = time.monotonic() + 1.0
+    try:
+        result = translator.translate(text)
+        if not result:
+            raise TranslationError("Google вернул пустой перевод")
+        return result
+    except TooManyRequests as exc:
+        GOOGLE_COOLDOWN = time.monotonic() + 600
+        raise TranslationError("Google Translate: лимит запросов") from exc
+    except Exception as exc:
+        GOOGLE_COOLDOWN = time.monotonic() + 60
+        raise TranslationError(str(exc)) from exc
 
 
 def _google_translate(parts):
-    """Бесплатный Google Translate — запасной вариант (с GitHub его часто блокируют)."""
+    """Резервный перевод: каждый запрос ограничен по частоте и размеру."""
     from deep_translator import GoogleTranslator
     translator = GoogleTranslator(source="auto", target=TRANSLATE_TO)
-
-    # Абзацы склеиваются в куски до 4500 символов: меньше запросов
-    result, batch = [], []
-
-    def flush():
-        if not batch:
-            return
-        translated = _translate_chunk(translator, "\n".join(batch)).split("\n")
-        if len(translated) == len(batch):
-            result.extend(translated)
-        else:  # переводчик изменил разбиение — переводим по одному абзацу
-            result.extend(_translate_chunk(translator, p) for p in batch)
-        batch.clear()
-        time.sleep(0.5)
-
+    result = []
     for part in parts:
-        part = part.replace("\n", " ")
         if not part.strip():
-            flush()
             result.append(part)
             continue
-        if len(part) > 4500:
-            flush()
-            result.append("".join(_translate_chunk(translator, part[i:i + 4500])
-                                  for i in range(0, len(part), 4500)))
-            continue
-        if batch and len("\n".join(batch)) + len(part) > 4500:
-            flush()
-        batch.append(part)
-    flush()
+        pieces = re.findall(r".{1,4400}(?:\s|$)|.{1,4400}", part, flags=re.S)
+        result.append(" ".join(_translate_chunk(translator, piece) for piece in pieces))
+    return result
+
+
+def _validated_translation(parts, result):
+    if (not isinstance(result, list) or len(result) != len(parts)
+            or any(not isinstance(value, str) or (source.strip() and not value.strip())
+                   for source, value in zip(parts, result))):
+        raise TranslationError("перевод вернулся не в ожидаемом формате")
+    if TRANSLATE_TO == "ru" and not is_russian(" ".join(result), share=0.3):
+        raise TranslationError("перевод вернулся не на русском")
     return result
 
 
 def translate(parts, lang):
-    """Переводит список строк, сохраняя разбиение.
-    Сначала Gemini (если задан GEMINI_API_KEY), при ошибке — бесплатный Google Translate.
-    Если не сработало ничего, бросает TranslationError: пост на чужом языке не выйдет,
-    новость останется в очереди до следующего запуска."""
+    """Gemini → локальная модель en→ru → Google. Никогда не публикуем исходник как перевод."""
     if not TRANSLATE_TO or lang == TRANSLATE_TO or not parts:
         return parts
     if TRANSLATE_TO == "ru" and all(is_russian(p) for p in parts):
-        return parts  # источник уже на русском, даже если это не отмечено в feeds.py
-
-    result, errors = None, []
+        return parts
+    engines = []
     if GEMINI_API_KEY:
+        engines.append(("Gemini", _gemini_translate))
+    if TRANSLATE_TO == "ru" and lang in (None, "", "en") and os.getenv("OFFLINE_TRANSLATION", "1") == "1":
+        import offline_translate
+        engines.append(("Argos (локальный)", offline_translate.translate))
+    engines.append(("Google", _google_translate))
+    errors = []
+    for name, engine in engines:
         try:
-            result = _gemini_translate(parts)
+            result = _validated_translation(parts, engine(parts))
+            if errors:
+                print(f"[!] Перевод выполнен резервным способом: {name}")
+            return result
         except Exception as exc:
-            errors.append(f"Gemini: {exc}")
-    if result is None:
-        try:
-            result = _google_translate(parts)
-        except Exception as exc:
-            errors.append(f"Google: {exc}")
-    if result is None:
-        raise TranslationError("; ".join(errors))
-
-    # В переводе остаются латинские названия (iPhone, GTA), поэтому достаточно трети кириллицы
-    if TRANSLATE_TO == "ru" and not is_russian(" ".join(result), share=0.3):
-        raise TranslationError("перевод вернулся не на русском")
-    return result
+            errors.append(f"{name}: {exc}")
+    raise TranslationError("; ".join(errors))
 
 
 # ---------- выжимка для поста ----------
@@ -1277,12 +1191,7 @@ def first_sentences(text, limit=320):
 
 def digest(item, summary, paragraphs):
     """Заголовок, краткий пересказ, факты, «Что это значит?» и полный перевод для Telegraph."""
-    full = []
-    if paragraphs:
-        try:
-            full = translate(paragraphs, item["lang"])
-        except TranslationError as exc:
-            print(f"[!] полный текст не переведён, пост без «Читать полностью»: {exc}")
+    post = None
     if GEMINI_API_KEY and TRANSLATE_TO:
         article = {"title": item["title"], "summary": summary,
                    "text": "\n".join(take_chars(paragraphs, 8000))}
@@ -1293,20 +1202,32 @@ def digest(item, summary, paragraphs):
             except Exception as exc:
                 print(f"[!] не удалось сделать выжимку, перевожу без неё: {exc}")
                 break
+            if not isinstance(data, dict):
+                print("[!] выжимка вернулась не того формата")
+                continue
             title, lead = str(data.get("title", "")).strip(), str(data.get("lead", "")).strip()
             meaning = str(data.get("meaning", "")).strip()
             text = " ".join([title, lead, meaning])
             if not title or not lead or (TRANSLATE_TO == "ru" and not is_russian(text, share=0.3)):
                 print("[!] выжимка вернулась не того формата")
                 continue
-            if attempt == 0 and garbled(text):
+            if garbled(text):
                 print("[!] в выжимке слова со смешанными буквами — прошу переписать")
                 continue
-            return {"title": title, "lead": lead, "meaning": meaning, "paragraphs": full}
-    # Запасной вариант: обычный перевод, суть — первые предложения описания
-    translated = translate([item["title"], summary], item["lang"])
-    return {"title": translated[0], "lead": first_sentences(translated[1]), "meaning": "",
-            "paragraphs": full}
+            post = {"title": title, "lead": lead, "meaning": meaning}
+            break
+    if post is None:
+        # Сначала гарантируем заголовок и краткий текст, а затем пробуем полную статью.
+        source_summary = summary or " ".join(paragraphs[:2]) or item["title"]
+        translated = translate([item["title"], source_summary[:1800]], item["lang"])
+        post = {"title": translated[0], "lead": first_sentences(translated[1]), "meaning": ""}
+    post["paragraphs"] = []
+    if paragraphs:
+        try:
+            post["paragraphs"] = translate(paragraphs, item["lang"])
+        except TranslationError as exc:
+            print(f"[!] полный текст не переведён, пост без «Читать полностью»: {exc}")
+    return post
 
 
 # ---------- Telegraph (полный текст внутри Telegram) ----------
@@ -1864,6 +1785,7 @@ def run(only=None):
         order = CATEGORIES[start:] + CATEGORIES[:start]
         state["next_category"] = (start + 1) % len(CATEGORIES)
 
+    translation_failed = False
     for _ in range(6):  # повтор или статья не открылась — пробуем следующий сюжет
         pooled = choose(state["pool"], order, now)
         if pooled is None:
@@ -1890,7 +1812,10 @@ def run(only=None):
             info = publish(category, story, urgent)
         except TranslationError as exc:
             # Переводчик недоступен — новость остаётся в очереди до следующего запуска
+            translation_failed = True
             problem("translate", f"Не получается перевести новости, посты отложены: {exc}")
+            if os.getenv("GITHUB_ACTIONS") == "true":
+                print("::warning title=Fluxwire translation unavailable::All translation engines failed; story retained for retry")
             break
         except Exception as exc:
             if any(s in str(exc) for s in FATAL_TG_ERRORS):
@@ -1928,6 +1853,7 @@ def run(only=None):
     maybe_digest(state)
     send_alerts(state)
     save_state(state)
+    return not translation_failed
 
 
 # ---------- проверки ----------
@@ -2003,7 +1929,8 @@ if __name__ == "__main__":
             time.sleep(max(30, INTERVAL_MIN * 60 - (time.time() - started)))
     else:
         try:
-            run(sys.argv[1] if len(sys.argv) > 1 else None)
+            if run(sys.argv[1] if len(sys.argv) > 1 else None) is False:
+                sys.exit(1)  # состояние сохранено, сбой перевода виден в Actions
         except Exception as exc:
             report_crash(exc)
             raise

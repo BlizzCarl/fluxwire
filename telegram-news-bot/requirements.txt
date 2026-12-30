@@ -5,3 +5,5 @@ trafilatura>=1.8
 deep-translator>=1.11
 fastembed>=0.4
 numpy>=1.26
+ctranslate2>=4.4,<5
+sentencepiece>=0.2,<1
