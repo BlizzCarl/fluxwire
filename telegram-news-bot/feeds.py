@@ -1,5 +1,4 @@
-# Категории публикуются по кругу. При запуске раз в 10 минут
-# каждая из 7 категорий получает слот примерно раз в 70 минут.
+# Все категории участвуют в общем отборе; слабый сюжет не публикуется ради квоты.
 # Только зарубежные источники: всё переводится на русский автоматически.
 # Ссылки на RSS иногда меняются: нерабочие источники бот просто пропускает
 # (смотрите строки с [!] в логах), а если лента молчит 3 часа подряд — пишет вам в личку.
@@ -32,6 +31,9 @@ CATEGORIES = [
             {"name": "The Guardian", "url": "https://www.theguardian.com/world/rss", "guardian": {"section": "world"}},
             {"name": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml"},
             {"name": "France 24", "url": "https://www.france24.com/en/rss"},
+            # Не отдельная экономическая рубрика: крупные мировые события и знакомые компании.
+            {"name": "BBC Business", "url": "https://feeds.bbci.co.uk/news/business/rss.xml",
+             "business_selective": True},
         ],
     },
     {
@@ -84,6 +86,7 @@ CATEGORIES = [
         "tag": "игры",
         "feeds": [
             {"name": "GameSpot", "url": "https://www.gamespot.com/feeds/news/"},
+            {"name": "GameSpot Reviews", "url": "https://www.gamespot.com/feeds/reviews/"},
             {"name": "VGC", "url": "https://www.videogameschronicle.com/feed/"},
             {"name": "Eurogamer", "url": "https://www.eurogamer.net/feed"},
             {"name": "PC Gamer", "url": "https://www.pcgamer.com/rss/"},
@@ -101,6 +104,7 @@ CATEGORIES = [
             {"name": "Deadline", "url": "https://deadline.com/feed/"},
             {"name": "The Hollywood Reporter", "url": "https://www.hollywoodreporter.com/feed/"},
             {"name": "IndieWire", "url": "https://www.indiewire.com/feed/"},
+            {"name": "The Guardian Film", "url": "https://www.theguardian.com/film/rss"},
         ],
     },
     {
@@ -113,6 +117,10 @@ CATEGORIES = [
             {"name": "BBC Sport", "url": "https://feeds.bbci.co.uk/sport/football/rss.xml"},
             {"name": "The Guardian Football", "url": "https://www.theguardian.com/football/rss", "guardian": {"section": "football"}},
             {"name": "Sky Sports Football", "url": "https://www.skysports.com/rss/12040"},
+            # Формула-1: независимый BBC и два раздела Motorsport Network.
+            {"name": "BBC Formula 1", "url": "https://feeds.bbci.co.uk/sport/formula1/rss.xml"},
+            {"name": "Motorsport", "url": "https://www.motorsport.com/rss/f1/news/"},
+            {"name": "Autosport", "url": "https://www.autosport.com/rss/f1/news/"},
             # Бокс
             {"name": "BBC Sport Boxing", "url": "https://feeds.bbci.co.uk/sport/boxing/rss.xml"},
             {"name": "The Guardian Boxing", "url": "https://www.theguardian.com/sport/boxing/rss", "guardian": {"tag": "sport/boxing"}},
